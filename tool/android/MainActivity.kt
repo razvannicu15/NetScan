@@ -250,18 +250,22 @@ class MainActivity : FlutterActivity() {
     }
 
     // Step detector from the accelerometer (no permission needed).
-    // - adaptive peak detection on the bounce of each step
+    // - only the VERTICAL bounce counts (acceleration along gravity): walking
+    //   moves the phone up and down, sliding it on a table does not
     // - peaks while the phone is being rotated (gyroscope) are ignored
-    // - steps only count inside a walking rhythm: 4 regular peaks in a row
-    //   (0.28–1.5 s apart) start a walk; isolated jolts never move you
+    // - steps count only inside a regular walking rhythm: 5 peaks in a row,
+    //   0.3–1.4 s apart and similar to each other, confirm a walk
     private var steps = 0
     private var lastPeakAt = 0L
-    private var baseline = 9.81
+    private var gx = 0.0
+    private var gy = 0.0
+    private var gz = 9.81
     private var fast = 0.0
     private var prev = 0.0
     private var rising = false
-    private var peakAvg = 1.8
+    private var peakAvg = 2.0
     private var chain = 0
+    private var interval = 0.0
     private var gyroSmooth = 0.0
 
     private val gyroListener = object : SensorEventListener {
@@ -280,40 +284,51 @@ class MainActivity : FlutterActivity() {
             val x = e.values[0].toDouble()
             val y = e.values[1].toDouble()
             val z = e.values[2].toDouble()
-            val mag = Math.sqrt(x * x + y * y + z * z)
-            baseline = baseline * 0.98 + mag * 0.02
-            fast = fast * 0.7 + (mag - baseline) * 0.3
+            // slow low-pass = gravity direction
+            gx = gx * 0.97 + x * 0.03
+            gy = gy * 0.97 + y * 0.03
+            gz = gz * 0.97 + z * 0.03
+            val gn = Math.sqrt(gx * gx + gy * gy + gz * gz).coerceAtLeast(0.1)
+            // linear acceleration projected on gravity = vertical bounce
+            val vertical = ((x - gx) * gx + (y - gy) * gy + (z - gz) * gz) / gn
+            fast = fast * 0.7 + vertical * 0.3
             val now = System.currentTimeMillis()
             if (fast > prev) {
                 rising = true
             } else if (rising && fast < prev) {
                 rising = false
-                val threshold = Math.max(1.2, peakAvg * 0.6)
+                val threshold = Math.max(1.4, peakAvg * 0.6)
                 if (prev > threshold) onPeak(now, prev)
             }
             prev = fast
-            // long pause: the walk is over
-            if (chain > 0 && now - lastPeakAt > 1500) chain = 0
+            if (chain > 0 && now - lastPeakAt > 1400) chain = 0 // stopped
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
     private fun onPeak(now: Long, height: Double) {
-        if (gyroSmooth > 1.6) {
-            // phone is being turned in the hand, not walked with
+        if (gyroSmooth > 1.6) { // being turned in the hand
             chain = 0
             lastPeakAt = now
             return
         }
-        val dt = now - lastPeakAt
-        if (dt < 280) return
-        chain = if (dt <= 1500 && chain > 0) chain + 1 else 1
+        val dt = (now - lastPeakAt).toDouble()
+        if (dt < 300) return
+        val regular = chain > 0 && dt <= 1400 &&
+            (chain < 2 || Math.abs(dt - interval) <= interval * 0.4)
+        if (regular) {
+            chain++
+            interval = if (chain <= 2) dt else interval * 0.7 + dt * 0.3
+        } else {
+            chain = 1
+            interval = 0.0
+        }
         lastPeakAt = now
         peakAvg = peakAvg * 0.85 + Math.min(height, 6.0) * 0.15
-        if (chain == 4) {
-            steps += 4 // walk confirmed: count the first steps too
-        } else if (chain > 4) {
+        if (chain == 5) {
+            steps += 5 // walk confirmed: count the first steps too
+        } else if (chain > 5) {
             steps++
         }
     }
