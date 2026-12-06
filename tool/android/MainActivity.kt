@@ -78,6 +78,11 @@ class MainActivity : FlutterActivity() {
                     }
                     "heading" -> result.success(azimuth)
                     "steps" -> result.success(steps)
+                    "stepDirs" -> {
+                        val out = ArrayList<Double>(stepOut)
+                        stepOut.clear()
+                        result.success(out)
+                    }
                     "tone" -> {
                         tone(call.argument<Int>("level") ?: 5)
                         result.success(null)
@@ -231,6 +236,12 @@ class MainActivity : FlutterActivity() {
 
     private var sensorManager: SensorManager? = null
     private var azimuth: Double? = null
+    private var hsx = 0.0
+    private var hsy = 0.0
+    private fun walkDir(): Double = (Math.toDegrees(Math.atan2(hsx, hsy)) + 360.0) % 360.0
+    // direction of every step: pending until the walk is confirmed, then handed to Dart
+    private val stepPending = ArrayList<Double>()
+    private val stepOut = ArrayList<Double>()
     private val compassListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
             val rot = FloatArray(9)
@@ -244,6 +255,9 @@ class MainActivity : FlutterActivity() {
                 SensorManager.getOrientation(r2, o)
             }
             azimuth = (Math.toDegrees(o[0].toDouble()) + 360.0) % 360.0
+            // smoothed walking direction (removes hand sway), used for each step
+            hsx = hsx * 0.9 + Math.sin(o[0].toDouble()) * 0.1
+            hsy = hsy * 0.9 + Math.cos(o[0].toDouble()) * 0.1
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
@@ -297,40 +311,55 @@ class MainActivity : FlutterActivity() {
                 rising = true
             } else if (rising && fast < prev) {
                 rising = false
-                val threshold = Math.max(1.4, peakAvg * 0.6)
+                val threshold = if (chain >= 5) Math.max(1.0, peakAvg * 0.45) else Math.max(1.3, peakAvg * 0.55)
                 if (prev > threshold) onPeak(now, prev)
             }
             prev = fast
-            if (chain > 0 && now - lastPeakAt > 1400) chain = 0 // stopped
+            // stopped (a confirmed walk tolerates one missed beat)
+            if (chain > 0 && now - lastPeakAt > (if (chain >= 5) 2000 else 1400)) {
+                chain = 0
+                stepPending.clear()
+            }
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
     }
 
     private fun onPeak(now: Long, height: Double) {
-        if (gyroSmooth > 1.6) { // being turned in the hand
+        val dt = (now - lastPeakAt).toDouble()
+        if (dt < 300) return
+        val walking = chain >= 5
+        if (!walking && gyroSmooth > 1.6) { // turned in the hand while standing
             chain = 0
+            stepPending.clear()
             lastPeakAt = now
             return
         }
-        val dt = (now - lastPeakAt).toDouble()
-        if (dt < 300) return
-        val regular = chain > 0 && dt <= 1400 &&
-            (chain < 2 || Math.abs(dt - interval) <= interval * 0.4)
+        val regular = chain > 0 && dt <= 1400 && (walking || chain < 2 ||
+            Math.abs(dt - interval) <= interval * 0.45)
         if (regular) {
             chain++
             interval = if (chain <= 2) dt else interval * 0.7 + dt * 0.3
         } else {
             chain = 1
             interval = 0.0
+            stepPending.clear()
         }
         lastPeakAt = now
         peakAvg = peakAvg * 0.85 + Math.min(height, 6.0) * 0.15
-        if (chain == 5) {
-            steps += 5 // walk confirmed: count the first steps too
-        } else if (chain > 5) {
+        val dir = walkDir()
+        if (chain < 5) {
+            stepPending.add(dir)
+        } else {
+            if (chain == 5) { // walk confirmed: release the first steps with their own directions
+                stepOut.addAll(stepPending)
+                steps += stepPending.size
+                stepPending.clear()
+            }
+            stepOut.add(dir)
             steps++
         }
+        if (stepOut.size > 500) stepOut.subList(0, stepOut.size - 500).clear()
     }
 
     private fun compassStart(): Boolean {
@@ -347,6 +376,9 @@ class MainActivity : FlutterActivity() {
         }
         chain = 0
         steps = 0
+        gx = 0.0; gy = 0.0; gz = 9.81
+        hsx = 0.0; hsy = 0.0
+        stepPending.clear(); stepOut.clear()
         sensorManager = sm
         return true
     }

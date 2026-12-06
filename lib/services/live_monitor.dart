@@ -278,6 +278,16 @@ class Compass {
     }
   }
 
+  /// Directions (deg) of the steps detected since the last call, in order.
+  static Future<List<double>?> stepDirs() async {
+    try {
+      final l = await _ch.invokeMethod<List<dynamic>>('stepDirs');
+      return l?.map((e) => (e as num).toDouble()).toList();
+    } catch (_) {
+      return null;
+    }
+  }
+
   static Future<double?> heading() async {
     try {
       return (await _ch.invokeMethod<num>('heading'))?.toDouble();

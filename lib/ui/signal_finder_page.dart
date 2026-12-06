@@ -51,7 +51,6 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
 
   // path
   double _x = 0, _y = 0;
-  int? _lastSteps;
   int _walked = 0;
   final List<_P> _trail = [];
 
@@ -93,19 +92,17 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
   // ------------------------------------------------------------------ sensors
   Future<void> _readSensors() async {
     final h = await Compass.heading();
-    int? steps;
-    if (_tickN++ % 3 == 0) steps = await Compass.steps();
+    List<double>? dirs;
+    if (_tickN++ % 3 == 0) dirs = await Compass.stepDirs();
     if (!mounted || h == null) return;
     setState(() {
       final cur = _heading;
       _heading = cur == null ? h : (cur + (((h - cur + 540) % 360) - 180) * 0.2 + 360) % 360;
 
-      if (steps != null) {
-        final last = _lastSteps;
-        _lastSteps = steps;
-        if (last != null && steps > last && _smooth != null) {
-          final rad = _heading! * pi / 180;
-          for (var i = 0; i < steps - last; i++) {
+      if (dirs != null && dirs.isNotEmpty) {
+        if (_smooth != null) {
+          for (final d in dirs) {
+            final rad = d * pi / 180; // each step keeps its own direction
             _x += sin(rad) * _stepLen;
             _y += cos(rad) * _stepLen;
             _walked++;
