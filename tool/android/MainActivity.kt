@@ -250,16 +250,31 @@ class MainActivity : FlutterActivity() {
     }
 
     // Step detector from the accelerometer (no permission needed).
-    // Adaptive: a slow baseline removes gravity / how the phone is held,
-    // a fast filter follows the bounce of each step; peaks above a threshold
-    // that adapts to how hard you walk count as steps.
+    // - adaptive peak detection on the bounce of each step
+    // - peaks while the phone is being rotated (gyroscope) are ignored
+    // - steps only count inside a walking rhythm: 4 regular peaks in a row
+    //   (0.28–1.5 s apart) start a walk; isolated jolts never move you
     private var steps = 0
-    private var lastStepAt = 0L
+    private var lastPeakAt = 0L
     private var baseline = 9.81
     private var fast = 0.0
     private var prev = 0.0
     private var rising = false
-    private var peakAvg = 1.6
+    private var peakAvg = 1.8
+    private var chain = 0
+    private var gyroSmooth = 0.0
+
+    private val gyroListener = object : SensorEventListener {
+        override fun onSensorChanged(e: SensorEvent) {
+            val x = e.values[0].toDouble()
+            val y = e.values[1].toDouble()
+            val z = e.values[2].toDouble()
+            gyroSmooth = gyroSmooth * 0.8 + Math.sqrt(x * x + y * y + z * z) * 0.2
+        }
+
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
     private val stepListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
             val x = e.values[0].toDouble()
@@ -272,20 +287,35 @@ class MainActivity : FlutterActivity() {
             if (fast > prev) {
                 rising = true
             } else if (rising && fast < prev) {
-                // local peak at `prev`
                 rising = false
-                val threshold = Math.max(0.9, peakAvg * 0.55)
-                val dt = now - lastStepAt
-                if (prev > threshold && dt > 280) {
-                    steps++
-                    lastStepAt = now
-                    peakAvg = peakAvg * 0.8 + Math.min(prev, 6.0) * 0.2
-                }
+                val threshold = Math.max(1.2, peakAvg * 0.6)
+                if (prev > threshold) onPeak(now, prev)
             }
             prev = fast
+            // long pause: the walk is over
+            if (chain > 0 && now - lastPeakAt > 1500) chain = 0
         }
 
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private fun onPeak(now: Long, height: Double) {
+        if (gyroSmooth > 1.6) {
+            // phone is being turned in the hand, not walked with
+            chain = 0
+            lastPeakAt = now
+            return
+        }
+        val dt = now - lastPeakAt
+        if (dt < 280) return
+        chain = if (dt <= 1500 && chain > 0) chain + 1 else 1
+        lastPeakAt = now
+        peakAvg = peakAvg * 0.85 + Math.min(height, 6.0) * 0.15
+        if (chain == 4) {
+            steps += 4 // walk confirmed: count the first steps too
+        } else if (chain > 4) {
+            steps++
+        }
     }
 
     private fun compassStart(): Boolean {
@@ -297,6 +327,10 @@ class MainActivity : FlutterActivity() {
         sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
             sm.registerListener(stepListener, it, SensorManager.SENSOR_DELAY_GAME)
         }
+        sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let {
+            sm.registerListener(gyroListener, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+        chain = 0
         steps = 0
         sensorManager = sm
         return true
@@ -305,6 +339,7 @@ class MainActivity : FlutterActivity() {
     private fun compassStop() {
         sensorManager?.unregisterListener(compassListener)
         sensorManager?.unregisterListener(stepListener)
+        sensorManager?.unregisterListener(gyroListener)
         sensorManager = null
         azimuth = null
     }
