@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart';
 import '../core/ports.dart';
 import '../core/utils.dart';
 import '../models/device.dart';
+import 'device_match.dart';
 import 'local_network.dart';
 import 'oui_service.dart';
 import 'port_scanner.dart';
@@ -68,7 +69,8 @@ class ScanController extends ChangeNotifier {
         .values
         .where((d) =>
             !onlineKeys.contains(d.storeKey) &&
-            !(d.mac == null && onlineIps.contains(d.ip)))
+            // not paired with the remembered ones until the scan ends
+            !(scanning && onlineIps.contains(d.ip)))
         .toList()
       ..sort((a, b) => b.lastSeen.compareTo(a.lastSeen));
     return list;
@@ -347,23 +349,6 @@ class ScanController extends ChangeNotifier {
     _finish(net, known, cancelled: cancel.isCancelled);
   }
 
-  /// Finds the remembered entry for [d]: by MAC, then by IP.
-  Device? _match(Map<String, Device> known, Device d) {
-    final mac = d.mac;
-    if (mac != null) {
-      final m = known[mac];
-      if (m != null) return m;
-    }
-    final byIp = known['ip:${d.ip}'];
-    if (byIp != null) return byIp;
-    if (mac == null) {
-      for (final k in known.values) {
-        if (k.ip == d.ip) return k;
-      }
-    }
-    return null;
-  }
-
   /// Incremented after every finished scan; [newCount] = new devices in it.
   int scanSerial = 0;
   int newCount = 0;
@@ -373,29 +358,30 @@ class ScanController extends ChangeNotifier {
   void _finish(LocalNetwork net, Map<String, Device> known,
       {bool cancelled = false}) {
     final now = DateTime.now();
-    final isFirstScan = known.isEmpty;
+    final canBeNew = history.wasScanned(net.id) && !cancelled;
+    final matches = DeviceMatcher.match(known.values, _devices.values);
     for (final d in _devices.values) {
-      d.vendor ??= OuiService.instance.lookup(d.mac);
-      final prev = _match(known, d);
-      if (prev != null) {
-        // Same device seen before: keep identity even if this scan missed the MAC.
-        if (d.mac == null && prev.mac != null) {
-          d.mac = prev.mac;
-          d.vendor ??= prev.vendor ?? OuiService.instance.lookup(prev.mac);
-        }
-        if (prev.storeKey != d.storeKey) known.remove(prev.storeKey);
-        d.customName = prev.customName;
-        d.known = prev.known;
-        d.firstSeen = prev.firstSeen;
-        d.isNew = false;
-      } else {
-        d.isNew = !isFirstScan && !d.isSelf;
-      }
+      final prev = matches[d];
       d.lastSeen = now;
       d.online = true;
-      if (d.mac != null) known.remove('ip:${d.ip}');
-      known[d.storeKey] = d;
+      d.wasSelf = d.isSelf;
+      if (prev != null) {
+        d.inherit(prev);
+        d.isNew = false;
+        known[d.storeKey] = d;
+      }
+      d.vendor ??= OuiService.instance.lookup(d.mac);
     }
+    for (final d in _devices.values) {
+      if (matches.containsKey(d)) continue;
+      var key = d.mac ?? 'ip:${d.ip}';
+      if (known.containsKey(key)) key = '$key#${now.millisecondsSinceEpoch}';
+      d.uid = key;
+      d.isNew = canBeNew && !d.isSelf;
+      // A stopped scan knows too little to remember devices it can't recognise.
+      if (!cancelled) known[key] = d;
+    }
+    if (!cancelled) history.markScanned(net.id);
     history.save();
     newCount = cancelled ? 0 : _devices.values.where((d) => d.isNew).length;
     scanSerial++;

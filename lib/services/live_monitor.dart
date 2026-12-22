@@ -269,22 +269,18 @@ class Compass {
     } catch (_) {}
   }
 
-  /// Steps counted since [start] (accelerometer based).
-  static Future<int?> steps() async {
+  /// Steps detected since the last call, in order: direction (deg) and moment.
+  static Future<List<({double dir, DateTime at})>> newSteps() async {
     try {
-      return await _ch.invokeMethod<int>('steps');
+      // flat list: direction, age in ms, direction, age…
+      final l = await _ch.invokeListMethod<double>('stepDirs') ?? const <double>[];
+      final now = DateTime.now();
+      return [
+        for (var i = 0; i + 1 < l.length; i += 2)
+          (dir: l[i], at: now.subtract(Duration(milliseconds: l[i + 1].round())))
+      ];
     } catch (_) {
-      return null;
-    }
-  }
-
-  /// Directions (deg) of the steps detected since the last call, in order.
-  static Future<List<double>?> stepDirs() async {
-    try {
-      final l = await _ch.invokeMethod<List<dynamic>>('stepDirs');
-      return l?.map((e) => (e as num).toDouble()).toList();
-    } catch (_) {
-      return null;
+      return const [];
     }
   }
 

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import '../app_state.dart';
 import '../core/i18n.dart';
 import '../services/live_monitor.dart';
+import '../services/signal_map.dart';
 import 'widgets.dart';
 
 /// "Treasure map" signal finder: counts steps + compass heading to draw your
@@ -19,13 +20,6 @@ class SignalFinderPage extends StatefulWidget {
   State<SignalFinderPage> createState() => _SignalFinderPageState();
 }
 
-class _P {
-  _P(this.x, this.y, this.rssi);
-  final double x; // metres, east
-  final double y; // metres, north
-  final double rssi;
-}
-
 class _SignalFinderPageState extends State<SignalFinderPage> {
   static const _stepLen = 0.7; // metres
   static const _sectors = 12;
@@ -34,8 +28,8 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
   Timer? _beep;
   Timer? _sensors;
   double? _smooth;
-  int? _min;
-  int? _max;
+  double? _min;
+  double? _max;
   String? _ssid;
   bool get _sound => appSettings.finderSound;
   bool _hasCompass = false;
@@ -52,7 +46,9 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
   // path
   double _x = 0, _y = 0;
   int _walked = 0;
-  final List<_P> _trail = [];
+  final List<MapPoint> _trail = [];
+  final SignalLog _log = SignalLog();
+  MapPoint? _spot; // recomputed only when the path grows
 
   // one-time start turn (optional): which way to start exploring
   final List<double> _sum = List.filled(_sectors, 0);
@@ -66,57 +62,95 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
   DateTime _dirSince = DateTime.now();
   int _tickN = 0;
 
+  late final AppLifecycleListener _life;
+  bool _running = false;
+  bool _reading = false;
+  double? _drawnHeading;
+
   @override
   void initState() {
     super.initState();
     RoamingLog.instance.load();
-    _tick();
-    _read = Timer.periodic(const Duration(milliseconds: 400), (_) => _tick());
-    _scheduleBeep();
-    Compass.start().then((ok) {
-      if (!mounted) return;
-      setState(() => _hasCompass = ok);
-      if (ok) _sensors = Timer.periodic(const Duration(milliseconds: 60), (_) => _readSensors());
-    });
+    _life = AppLifecycleListener(onHide: _stop, onShow: _start);
+    _start();
   }
 
   @override
   void dispose() {
+    _life.dispose();
+    _stop();
+    super.dispose();
+  }
+
+  void _start() {
+    if (_running) return;
+    _running = true;
+    _tick();
+    _read = Timer.periodic(const Duration(milliseconds: 400), (_) => _tick());
+    _scheduleBeep();
+    Compass.start().then((ok) {
+      if (!mounted || !_running) {
+        Compass.stop();
+        return;
+      }
+      setState(() => _hasCompass = ok);
+      _sensors?.cancel();
+      if (ok) _sensors = Timer.periodic(const Duration(milliseconds: 60), (_) => _readSensors());
+    });
+  }
+
+  /// Sensors, Wi-Fi reads and beeps rest while the app is in the background.
+  void _stop() {
+    _running = false;
     _read?.cancel();
     _beep?.cancel();
     _sensors?.cancel();
     Compass.stop();
-    super.dispose();
   }
 
   // ------------------------------------------------------------------ sensors
   Future<void> _readSensors() async {
-    final h = await Compass.heading();
-    List<double>? dirs;
-    if (_tickN++ % 3 == 0) dirs = await Compass.stepDirs();
-    if (!mounted || h == null) return;
-    setState(() {
+    if (_reading) return;
+    _reading = true;
+    try {
+      final h = await Compass.heading();
+      final steps = _tickN++ % 3 == 0 ? await Compass.newSteps() : const <({double dir, DateTime at})>[];
+      if (!mounted || h == null) return;
       final cur = _heading;
       _heading = cur == null ? h : (cur + (((h - cur + 540) % 360) - 180) * 0.2 + 360) % 360;
-
-      if (dirs != null && dirs.isNotEmpty) {
-        if (_smooth != null) {
-          for (final d in dirs) {
-            final rad = d * pi / 180; // each step keeps its own direction
-            _x += sin(rad) * _stepLen;
-            _y += cos(rad) * _stepLen;
-            _walked++;
-            final last = _trail.isEmpty ? null : _trail.last;
-            if (last == null || sqrt(pow(last.x - _x, 2) + pow(last.y - _y, 2)) >= 0.35) {
-              _trail.add(_P(_x, _y, _smooth!));
-            }
-          }
-          if (_trail.length > 600) _trail.removeRange(0, _trail.length - 600);
-          if (_walked >= 3) _calibDone = true; // started walking: skip the turn
-        }
+      for (final s in steps) {
+        _addStep(s.dir, s.at);
       }
+      if (steps.isNotEmpty) {
+        if (_trail.length > 600) _trail.removeRange(0, _trail.length - 600);
+        _spot = bestSpot(_trail);
+        if (_walked >= 3) _calibDone = true; // started walking: skip the turn
+      }
+      final oldDir = _dir;
       _updateArrow();
-    });
+      // redraw only when something visible changed
+      final drawn = _drawnHeading;
+      if (steps.isNotEmpty ||
+          _dir != oldDir ||
+          drawn == null ||
+          (((_heading! - drawn + 540) % 360) - 180).abs() >= 0.7) {
+        setState(() => _drawnHeading = _heading);
+      }
+    } finally {
+      _reading = false;
+    }
+  }
+
+  void _addStep(double dir, DateTime at) {
+    final rssi = _log.at(at); // the signal at that step, not the one right now
+    if (rssi == null) return;
+    final rad = dir * pi / 180;
+    _x += sin(rad) * _stepLen;
+    _y += cos(rad) * _stepLen;
+    _walked++;
+    if (_trail.isEmpty || _trail.last.distanceTo(_x, _y) >= 0.35) {
+      _trail.add(MapPoint(_x, _y, rssi));
+    }
   }
 
   /// World bearing (deg) the arrow should point to, or null.
@@ -126,30 +160,11 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
     return _exploreDir;
   }
 
-  _P? get _best {
-    if (_trail.length < 4 || _smooth == null) return null;
-    _P? bestP;
-    var bestAvg = -999.0;
-    for (final p in _trail) {
-      var sum = 0.0;
-      var n = 0;
-      for (final q in _trail) {
-        if (pow(q.x - p.x, 2) + pow(q.y - p.y, 2) <= 1.0) {
-          sum += q.rssi;
-          n++;
-        }
-      }
-      if (n < 2) continue;
-      final avg = sum / n;
-      if (avg > bestAvg) {
-        bestAvg = avg;
-        bestP = _P(p.x, p.y, avg);
-      }
-    }
-    final b = bestP;
-    if (b == null) return null;
-    final d = sqrt(pow(b.x - _x, 2) + pow(b.y - _y, 2));
-    if (d < 1.2 || b.rssi - _smooth! < 3) return null; // you're already there
+  /// Best spot worth walking to: far enough and clearly stronger than here.
+  MapPoint? get _best {
+    final b = _spot;
+    if (b == null || _smooth == null) return null;
+    if (b.distanceTo(_x, _y) < 1.2 || b.rssi - _smooth! < 3) return null;
     return b;
   }
 
@@ -192,9 +207,10 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
       _channel = s.channel;
       _ssid = s.ssid;
       _smooth = _smooth == null ? r.toDouble() : _smooth! * 0.6 + r * 0.4;
-      _min = _min == null ? r : min(_min!, r);
-      _max = _max == null ? r : max(_max!, r);
-      if (_trail.isEmpty) _trail.add(_P(0, 0, _smooth!));
+      _log.add(DateTime.now(), _smooth!);
+      _min = min(_min ?? _smooth!, _smooth!);
+      _max = max(_max ?? _smooth!, _smooth!);
+      if (_trail.isEmpty) _trail.add(MapPoint(0, 0, _smooth!));
 
       // optional start turn, only while standing still
       final h = _heading;
@@ -230,7 +246,7 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
     _beep?.cancel();
     final ms = (1300 - _percent * 10.5).clamp(250, 1300).round();
     _beep = Timer(Duration(milliseconds: ms), () {
-      if (!mounted) return;
+      if (!mounted || !_running) return;
       if (_sound && _smooth != null) {
         LiveWifi.tone((_percent / 11.2).ceil().clamp(1, 9).toInt());
       }
@@ -242,6 +258,7 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
     _x = _y = 0;
     _walked = 0;
     _trail.clear();
+    _spot = null;
     _min = _max = null;
     _exploreDir = null;
     _calibDone = false;
@@ -303,12 +320,16 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
       sub = tr('Ca să știu în ce parte să pornești (${min(measured, 10)}/10). Sau pur și simplu începe să mergi.',
           'So I know which way to start (${min(measured, 10)}/10). Or just start walking.');
     } else if (best != null) {
-      final d = sqrt(pow(best.x - _x, 2) + pow(best.y - _y, 2));
+      final d = best.distanceTo(_x, _y);
       title = _dir == 0
           ? tr('Mergi înainte spre ⭐', 'Walk ahead to the ⭐')
           : tr('Cel mai bun loc e $dirWord', 'The best spot is $dirWord');
       sub = tr('${best.rssi.round()} dBm, la ~${d.round()} m. Ești acum la ${_smooth!.round()} dBm.',
           '${best.rssi.round()} dBm, ~${d.round()} m away. You are at ${_smooth!.round()} dBm now.');
+    } else if (_spot != null && _spot!.distanceTo(_x, _y) >= 1.2 && _spot!.rssi > _smooth!) {
+      title = tr('Aici e aproape la fel de bine', 'Nearly as good here');
+      sub = tr('Cel mai bun loc are doar cu puțin mai mult. Explorează și alte camere.',
+          'The best spot is only slightly stronger. Explore other rooms too.');
     } else if (_walked >= 3) {
       title = tr('Ești în cel mai bun loc găsit', 'You are at the best spot so far');
       sub = target != null
@@ -327,6 +348,9 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
       sub = tr('Semnalul e la fel în jur. Harta se desenează din pașii tăi.',
           'Signal is similar all around. The map is drawn from your steps.');
     }
+
+    // Same value as the ⭐ on the map, so the table and the message agree.
+    final bestShown = _spot == null ? (_max ?? _smooth!) : max(_spot!.rssi, _smooth!);
 
     final showRoam = _roamMsg != null && _roamAt != null && DateTime.now().difference(_roamAt!).inSeconds < 10;
     final nodeLine = [
@@ -502,8 +526,8 @@ class _SignalFinderPageState extends State<SignalFinderPage> {
             ),
             const SizedBox(height: 12),
             TableCard(margin: EdgeInsets.zero, children: [
-              InfoRow(Icons.arrow_upward, tr('Cel mai bun', 'Best'), '$_max dBm', copy: false),
-              InfoRow(Icons.arrow_downward, tr('Cel mai slab', 'Worst'), '$_min dBm', copy: false),
+              InfoRow(Icons.arrow_upward, tr('Cel mai bun', 'Best'), '${bestShown.round()} dBm', copy: false),
+              InfoRow(Icons.arrow_downward, tr('Cel mai slab', 'Worst'), '${(_min ?? _smooth!).round()} dBm', copy: false),
               if (_walked > 0)
                 InfoRow(Icons.directions_walk, tr('Distanță parcursă', 'Distance walked'),
                     '~${(_walked * _stepLen).round()} m', copy: false),
@@ -544,9 +568,9 @@ class _MapPainter extends CustomPainter {
   });
 
   final bool northUp;
-  final List<_P> trail;
+  final List<MapPoint> trail;
   final double x, y, heading;
-  final _P? best;
+  final MapPoint? best;
   final double? exploreDir;
   final Color grid, you, text;
   final Color Function(double) colorFor;

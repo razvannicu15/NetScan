@@ -77,9 +77,14 @@ class MainActivity : FlutterActivity() {
                         result.success(null)
                     }
                     "heading" -> result.success(azimuth)
-                    "steps" -> result.success(steps)
                     "stepDirs" -> {
-                        val out = ArrayList<Double>(stepOut)
+                        // direction, age in ms, direction, age...
+                        val now = System.currentTimeMillis()
+                        val out = ArrayList<Double>()
+                        for (s in stepOut) {
+                            out.add(s.first)
+                            out.add((now - s.second).toDouble())
+                        }
                         stepOut.clear()
                         result.success(out)
                     }
@@ -239,9 +244,9 @@ class MainActivity : FlutterActivity() {
     private var hsx = 0.0
     private var hsy = 0.0
     private fun walkDir(): Double = (Math.toDegrees(Math.atan2(hsx, hsy)) + 360.0) % 360.0
-    // direction of every step: pending until the walk is confirmed, then handed to Dart
-    private val stepPending = ArrayList<Double>()
-    private val stepOut = ArrayList<Double>()
+    // direction and time of every step: pending until the walk is confirmed, then handed to Dart
+    private val stepPending = ArrayList<Pair<Double, Long>>()
+    private val stepOut = ArrayList<Pair<Double, Long>>()
     private val compassListener = object : SensorEventListener {
         override fun onSensorChanged(e: SensorEvent) {
             val rot = FloatArray(9)
@@ -269,7 +274,6 @@ class MainActivity : FlutterActivity() {
     // - peaks while the phone is being rotated (gyroscope) are ignored
     // - steps count only inside a regular walking rhythm: 5 peaks in a row,
     //   0.3–1.4 s apart and similar to each other, confirm a walk
-    private var steps = 0
     private var lastPeakAt = 0L
     private var gx = 0.0
     private var gy = 0.0
@@ -347,17 +351,15 @@ class MainActivity : FlutterActivity() {
         }
         lastPeakAt = now
         peakAvg = peakAvg * 0.85 + Math.min(height, 6.0) * 0.15
-        val dir = walkDir()
+        val step = Pair(walkDir(), now)
         if (chain < 5) {
-            stepPending.add(dir)
+            stepPending.add(step)
         } else {
             if (chain == 5) { // walk confirmed: release the first steps with their own directions
                 stepOut.addAll(stepPending)
-                steps += stepPending.size
                 stepPending.clear()
             }
-            stepOut.add(dir)
-            steps++
+            stepOut.add(step)
         }
         if (stepOut.size > 500) stepOut.subList(0, stepOut.size - 500).clear()
     }
@@ -375,7 +377,6 @@ class MainActivity : FlutterActivity() {
             sm.registerListener(gyroListener, it, SensorManager.SENSOR_DELAY_GAME)
         }
         chain = 0
-        steps = 0
         gx = 0.0; gy = 0.0; gz = 9.81
         hsx = 0.0; hsy = 0.0
         stepPending.clear(); stepOut.clear()

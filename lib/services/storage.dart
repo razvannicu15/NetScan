@@ -102,6 +102,13 @@ class AppSettings extends ChangeNotifier {
 /// Devices seen in the past, per network.
 class DeviceHistory {
   final Map<String, Map<String, Device>> _byNetwork = {};
+
+  /// Networks scanned completely at least once: only there can a device be new.
+  final Set<String> _scanned = {};
+  static const _scannedKey = '#scanned';
+
+  bool wasScanned(String net) => _scanned.contains(net);
+  void markScanned(String net) => _scanned.add(net);
   bool _loaded = false;
 
   Future<void> load() async {
@@ -114,11 +121,13 @@ class DeviceHistory {
         value.forEach((k, v) {
           if (v is Map<String, dynamic>) {
             try {
-              m[k] = Device.fromJson(v);
+              m[k] = Device.fromJson(v)..uid = k;
             } catch (_) {}
           }
         });
         _byNetwork[net] = m;
+        // Files from older versions have no flag: they were scanned already.
+        if (value[_scannedKey] as bool? ?? m.isNotEmpty) _scanned.add(net);
       }
     });
   }
@@ -136,12 +145,16 @@ class DeviceHistory {
   Future<void> _write() async {
     await Storage.instance.writeJson('devices.json', {
       for (final e in _byNetwork.entries)
-        e.key: {for (final d in e.value.entries) d.key: d.value.toJson()},
+        e.key: {
+          _scannedKey: _scanned.contains(e.key),
+          for (final d in e.value.entries) d.key: d.value.toJson(),
+        },
     });
   }
 
   Future<void> clear() async {
     _byNetwork.clear();
+    _scanned.clear();
     await save();
   }
 }

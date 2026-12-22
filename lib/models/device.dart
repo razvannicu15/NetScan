@@ -56,6 +56,9 @@ class Device {
   List<OpenPort> openPorts = [];
   bool isGateway = false;
   bool isSelf = false;
+
+  /// For remembered devices: was it this phone/PC? null = saved by an old version.
+  bool? wasSelf;
   bool isNew = false;
   bool online = true;
   String? customName;
@@ -109,8 +112,25 @@ class Device {
         p.contains(37777);
   }
 
-  /// Key used for persistence (MAC when known, otherwise IP).
-  String get storeKey => mac ?? 'ip:$ip';
+  /// Stable key in the history; kept when the IP changes.
+  String? uid;
+  String get storeKey => uid ?? mac ?? 'ip:$ip';
+
+  /// Same device as [old]: keep what the user set and what this scan missed.
+  void inherit(Device old) {
+    uid = old.storeKey;
+    customName = old.customName;
+    known = old.known;
+    firstSeen = old.firstSeen;
+    mac ??= old.mac;
+    vendor ??= old.vendor;
+    hostname ??= old.hostname;
+    netbiosName ??= old.netbiosName;
+    mdnsName ??= old.mdnsName;
+    snmpName ??= old.snmpName;
+    upnpName ??= old.upnpName;
+    upnpModel ??= old.upnpModel;
+  }
 
   Map<String, dynamic> toJson() => {
         'ip': ip,
@@ -120,6 +140,8 @@ class Device {
         'netbios': netbiosName,
         'mdns': mdnsName,
         'upnp': upnpName,
+        'model': upnpModel,
+        'self': online ? isSelf : wasSelf,
         'customName': customName,
         'known': known,
         'snmp': snmpName,
@@ -136,6 +158,8 @@ class Device {
       ..netbiosName = j['netbios'] as String?
       ..mdnsName = j['mdns'] as String?
       ..upnpName = j['upnp'] as String?
+      ..upnpModel = j['model'] as String?
+      ..wasSelf = j['self'] as bool?
       ..customName = j['customName'] as String?
       ..known = j['known'] as bool? ?? false
       ..snmpName = j['snmp'] as String?
